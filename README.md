@@ -8,6 +8,10 @@
 
 **2.9.1 版**　适用于 macOS 13 及以上，支持 Apple 芯片和 Intel。
 
+本次修复了卸载受限目录中的应用时误报“诊断报告”权限的问题。轻驭会提示通过访达移除应用。取消授权或无法确认应用已移入废纸篓时，关联数据会保留。
+
+[2.9.1 版本说明](https://github.com/jinbeifenghou/QingYu/releases/tag/v2.9.1)　·　[备用 DMG 下载](https://github.com/jinbeifenghou/QingYu/raw/refs/heads/downloads/QingYu.dmg)
+
 - **应用更新**　集中检查 App Store、Homebrew 和官网版本，一键静默更新符合条件的官网应用。
 - **启动管理**　查看登录项和后台代理，按需启用或停用。
 - **扩展与网络权限**　按应用查看插件、小组件及签名声明的网络权限。
