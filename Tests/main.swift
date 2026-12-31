@@ -36,26 +36,36 @@ func testProtectedRemoval() throws {
     let entry=scan(program,peers:[],root:temp).first{$0.kind == .app}!
     let denied=CocoaError(.fileWriteNoPermission)
     do {
-        try Removal.move(entry,app:program,direct:{_ in throw denied},finder:{_ in throw RemovalProblem.cancelled})
+        try Removal.move(entry,app:program,direct:{_ in throw denied},finder:{_,_ in throw RemovalProblem.cancelled})
         fatalError("ignored cancellation")
     } catch RemovalProblem.cancelled {}
     let cache=found.first{$0.kind == .cache}!
     do {
-        try Removal.move(cache,app:program,direct:{_ in throw denied},finder:{_ in fatalError("forwarded user data to Finder")})
+        try Removal.move(cache,app:program,direct:{_ in throw denied},finder:{_,_ in fatalError("forwarded user data to Finder")})
         fatalError("ignored denied data access")
     } catch {precondition(Removal.permissionError(error))}
     precondition(chmod(folder.path,0o555)==0 && Removal.needsFinder(entry))
     do {
-        try Removal.move(entry,app:program,direct:{_ in fatalError()},finder:{_ in })
+        try Removal.move(entry,app:program,direct:{_ in fatalError()},finder:{_,_ in })
         fatalError("accepted unverified move")
     } catch RemovalProblem.unconfirmed {}
     precondition(identity(cache.url)==cache.token && identity(target)==entry.token)
-    var destination:NSURL?
-    defer {if let u=destination as URL?,identity(u)==program.token {try? fm.removeItem(at:u)}}
-    try Removal.move(entry,app:program,direct:{_ in fatalError()},finder:{url in
-        precondition(url.path==target.path && chmod(folder.path,0o700)==0)
-        try fm.trashItem(at:url,resultingItemURL:&destination)
-    })
+    precondition(chmod(folder.path,0o700)==0)
+    let simulateMove:(URL,URL)throws->Void = { source,dir in
+        try fm.moveItem(at:source,to:dir.appendingPathComponent(source.lastPathComponent))
+    }
+    do {
+        try Removal.stagedTrash(program,relocate:simulateMove,trash:{_ in throw denied})
+        fatalError("failed to keep recovery copy")
+    } catch RemovalProblem.staged(let saved) {
+        precondition(identity(saved)==program.token && identity(cache.url)==cache.token)
+        try fm.moveItem(at:saved,to:target)
+        try fm.removeItem(at:saved.deletingLastPathComponent())
+    }
+    let realFinder=ProcessInfo.processInfo.environment["QINGYU_TEST_FINDER"]=="1"
+    try Removal.move(entry,app:program,direct:{_ in throw denied},finder:realFinder ? Removal.finderMove:simulateMove)
+    defer {if let u=program.moved,inTrash(u),identity(u)==program.token {try? fm.removeItem(at:u)}}
+    print("Staged test with real Finder:",realFinder)
     precondition(wasTrashed(program))
     print("PASS protected folder, permission fallback, cancellation, identity and data isolation")
 }

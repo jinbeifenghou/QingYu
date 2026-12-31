@@ -497,7 +497,7 @@ struct Panel:View {
                     }.padding(16)
                 }
             }.box().clipShape(RoundedRectangle(cornerRadius:10)).padding(.horizontal,17)
-            Text(m.chosen.contains(where:Removal.needsFinder) ? "请先退出应用。此安装目录受限，将通过访达移到废纸篓，可能需要管理员授权。取消后保留关联数据。" : "请先退出应用并备份重要资料。所选文件将移到废纸篓。").foregroundColor(muted).padding(12)
+            Text(m.chosen.contains(where:Removal.needsFinder) ? "请先退出应用。此安装目录受限，访达将先把应用移到个人目录，轻驭再将其移入废纸篓。可能需要管理员授权。" : "请先退出应用并备份重要资料。所选文件将移到废纸篓。").foregroundColor(muted).padding(12)
             Divider()
             HStack{
                 Button("取消"){m.review=false}.keyboardShortcut(.cancelAction).frame(width:135,height:40).box(panel,10,sky)

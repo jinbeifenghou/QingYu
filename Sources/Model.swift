@@ -16,11 +16,13 @@ func validate(_ a:Program, _ items:[Entry], trashed:Bool, peers:[Program]) -> Bo
 
 enum RemovalProblem: LocalizedError {
     case changed, cancelled, denied, blocked, unconfirmed
+    case staged(URL)
     var errorDescription:String? {
         switch self {
+        case .staged(let url): return "应用已保存在以下位置，未清理关联数据。可在访达中将它拖回原目录。\n"+url.path
         case .changed: return "项目已变化或应用正在运行，请退出应用并重新扫描。"
         case .cancelled: return "已取消访达操作，未清理关联数据。"
-        case .denied: return "未获准控制访达。可在「系统设置 → 隐私与安全性 → 自动化」中允许轻驭控制访达，或在访达中手动移到废纸篓。"
+        case .denied: return "未获准控制访达。可在「系统设置 → 隐私与安全性 → 自动化」中允许轻驭控制访达。"
         case .blocked: return "访达未能移动应用。请在访达中按 ⌘⌫，根据系统提示授权，或使用厂商卸载程序。"
         case .unconfirmed: return "无法确认原应用已进入废纸篓，已保留关联数据。请检查访达中的应用和废纸篓。"
         }
@@ -40,11 +42,12 @@ enum Removal {
     // Pass the path as an argument, never as script source. Finder owns any authentication.
     static let script="""
     on run argv
-        set targetApp to (POSIX file (item 1 of argv)) as alias
         try
+            set targetApp to (POSIX file (item 1 of argv)) as alias
+            set holdingFolder to (POSIX file (item 2 of argv)) as alias
             tell application id "com.apple.finder"
                 activate
-                delete targetApp
+                move targetApp to holdingFolder
             end tell
             return 0
         on error errText number errNum
@@ -52,10 +55,10 @@ enum Removal {
         end try
     end run
     """
-    static func finderTrash(_ url:URL)throws {
+    static func finderMove(_ url:URL,_ folder:URL)throws {
         let proc=Process(), output=Pipe()
         proc.executableURL=URL(fileURLWithPath:"/usr/bin/osascript")
-        proc.arguments=["-e",script,"--",url.path]
+        proc.arguments=["-e",script,"--",url.path,folder.path]
         proc.standardOutput=output
         proc.standardError=FileHandle.nullDevice
         try proc.run()
@@ -69,9 +72,40 @@ enum Removal {
         default:throw RemovalProblem.blocked
         }
     }
+    // Finder only moves the package on the same volume. Never ask it to delete.
+    static func stagedTrash(_ app:Program,
+                            relocate:(URL,URL)throws->Void=finderMove,
+                            trash:(URL)throws->URL?={ url in
+                                var result:NSURL?
+                                try fm.trashItem(at:url,resultingItemURL:&result)
+                                return result as URL?
+                            })throws {
+        let folder=home.appendingPathComponent("轻驭待移除-"+UUID().uuidString,isDirectory:true)
+        try fm.createDirectory(at:folder,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
+        // Only remove an empty staging directory. A failed move must remain recoverable.
+        defer { _=rmdir(folder.path) }
+        let staged=folder.appendingPathComponent(app.url.lastPathComponent)
+        guard let sourceDevice=try fm.attributesOfItem(atPath:app.id)[.systemNumber] as? NSNumber,
+              let destDevice=try fm.attributesOfItem(atPath:folder.path)[.systemNumber] as? NSNumber,
+              sourceDevice==destDevice,identity(app.url)==app.token else {throw RemovalProblem.changed}
+        do {
+            try relocate(app.url,folder)
+            guard !fm.fileExists(atPath:app.id),identity(staged)==app.token,
+                  Program(staged)?.key==app.key,
+                  NSRunningApplication.runningApplications(withBundleIdentifier:app.key).isEmpty
+            else {throw RemovalProblem.unconfirmed}
+            let result=try trash(staged)
+            guard !fm.fileExists(atPath:app.id),!fm.fileExists(atPath:staged.path) else {throw RemovalProblem.unconfirmed}
+            if let dest=result,inTrash(dest),identity(dest)==app.token {return}
+            guard wasTrashed(app) else {throw RemovalProblem.unconfirmed}
+        } catch {
+            if fm.fileExists(atPath:staged.path) {throw RemovalProblem.staged(staged)}
+            throw error
+        }
+    }
     static func move(_ e:Entry,app:Program,
                      direct:(URL)throws->Void={try fm.trashItem(at:$0,resultingItemURL:nil)},
-                     finder:(URL)throws->Void=finderTrash)throws {
+                     finder:(URL,URL)throws->Void=finderMove)throws {
         guard !e.locked,identity(e.url)==e.token,e.url.resolvingSymlinksInPath().path==e.id else {throw RemovalProblem.changed}
         if !needsFinder(e) {
             do {try direct(e.url);return}
@@ -82,8 +116,7 @@ enum Removal {
               let current=Program(e.url),current.token==app.token,current.key==app.key,
               e.url.resolvingSymlinksInPath().path==e.id,
               NSRunningApplication.runningApplications(withBundleIdentifier:app.key).isEmpty else {throw RemovalProblem.changed}
-        try finder(e.url)
-        guard !fm.fileExists(atPath:e.id),wasTrashed(app) else {throw RemovalProblem.unconfirmed}
+        try stagedTrash(app,relocate:finder)
     }
 }
 
@@ -239,23 +272,25 @@ final class Model:ObservableObject {
                 }
                 DispatchQueue.global(qos:.userInitiated).async {
                     var done=0, errors=[String]()
+                    var recovery:URL?
                     // Process the bundle first, even if the review list changes its order.
                     for e in items.sorted(by:{$0.kind.rawValue<$1.kind.rawValue}) {
                         do {
                             try Removal.move(e,app:a)
                             done+=1
                         } catch {
+                            if case RemovalProblem.staged(let url)=error {recovery=url}
                             let message=Removal.permissionError(error) ? "当前账号没有移动该项目的权限。" : error.localizedDescription
                             errors.append(short(e.url)+"\n"+message)
                             if e.kind == .app {break}
                         }
                     }
-                    self.finishRemoval(a,items,done,errors)
+                    self.finishRemoval(a,items,done,errors,recovery)
                 }
             }
         }
     }
-    private func finishRemoval(_ a:Program,_ items:[Entry],_ done:Int,_ errors:[String]) {
+    private func finishRemoval(_ a:Program,_ items:[Entry],_ done:Int,_ errors:[String],_ recovery:URL?) {
         DispatchQueue.main.async {
             NSApp.activate(ignoringOtherApps:true)
             if done==0 && items.contains(where:{$0.kind == .app}) {
@@ -264,10 +299,12 @@ final class Model:ObservableObject {
                 alert.messageText="未完成卸载，已保留关联数据"
                 alert.informativeText=errors.joined(separator:"\n")
                 alert.addButton(withTitle:"好")
-                if identity(a.url)==a.token {alert.addButton(withTitle:"在访达中显示")}
+                let reveal=recovery ?? a.url
+                if fm.fileExists(atPath:reveal.path) {alert.addButton(withTitle:"在访达中显示")}
                 if alert.runModal() == .alertSecondButtonReturn {
-                    NSWorkspace.shared.activateFileViewerSelecting([a.url])
+                    NSWorkspace.shared.activateFileViewerSelecting([reveal])
                 }
+                if identity(a.url) != a.token {self.refresh(reset:true)}
                 return
             }
             if items.contains(where:{$0.kind == .app}) && done>0 {
