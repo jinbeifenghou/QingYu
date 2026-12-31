@@ -6,7 +6,7 @@
 
 **[下载轻驭最新版 DMG](https://github.com/jinbeifenghou/QingYu/releases/latest/download/QingYu.dmg)**　·　[SHA-256 校验文件](https://github.com/jinbeifenghou/QingYu/releases/latest/download/SHA256SUMS.txt)　·　[版本记录](https://github.com/jinbeifenghou/QingYu/releases)
 
-**2.9 版**　适用于 macOS 13 及以上，支持 Apple 芯片和 Intel。
+**2.9.1 版**　适用于 macOS 13 及以上，支持 Apple 芯片和 Intel。
 
 - **应用更新**　集中检查 App Store、Homebrew 和官网版本，一键静默更新符合条件的官网应用。
 - **启动管理**　查看登录项和后台代理，按需启用或停用。
@@ -46,7 +46,7 @@
 
 扫描 /Applications、~/Applications、/System/Applications 及其下最多三级普通子目录中带标识符的应用包。使用文件身份与废纸篓位置判断搬移。未收录、立刻清空废纸篓、权限受限或应用位于其他位置时，提醒可能无法触发。
 
-在当前用户资源库中按标识符、应用名称和特定软件规则定位常用数据。支持 Chrome、Firefox、Edge、VS Code、微信、QQ、Slack 等部分软件的专门提示。不能覆盖所有自定义目录。受限文件可能无法列出、统计或移除。Apple 应用、轻驭自身、识别出的共享容器和系统服务仅供查看。涉及驱动、系统扩展或特权服务时请使用厂商卸载程序。卸载和官网替换不请求提权，不清空废纸篓。
+在当前用户资源库中按标识符、应用名称和特定软件规则定位常用数据。支持 Chrome、Firefox、Edge、VS Code、微信、QQ、Slack 等部分软件的专门提示。不能覆盖所有自定义目录。受限文件可能无法列出、统计或移除。Apple 应用、轻驭自身、识别出的共享容器和系统服务仅供查看。涉及驱动、系统扩展或特权服务时请使用厂商卸载程序。受限安装目录中的应用会交由访达移到废纸篓，系统可能请求允许控制访达及管理员授权。取消授权或无法确认应用已移入废纸篓时，不清理关联数据。官网替换不请求提权，轻驭不清空废纸篓。
 
 ## 构建与测试
 

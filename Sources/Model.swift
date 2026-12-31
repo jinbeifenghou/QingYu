@@ -13,6 +13,80 @@ func validate(_ a:Program, _ items:[Entry], trashed:Bool, peers:[Program]) -> Bo
         fresh.contains{$0.id==item.id && $0.kind==item.kind && $0.token==item.token}
     }
 }
+
+enum RemovalProblem: LocalizedError {
+    case changed, cancelled, denied, blocked, unconfirmed
+    var errorDescription:String? {
+        switch self {
+        case .changed: return "项目已变化或应用正在运行，请退出应用并重新扫描。"
+        case .cancelled: return "已取消访达操作，未清理关联数据。"
+        case .denied: return "未获准控制访达。可在「系统设置 → 隐私与安全性 → 自动化」中允许轻驭控制访达，或在访达中手动移到废纸篓。"
+        case .blocked: return "访达未能移动应用。请在访达中按 ⌘⌫，根据系统提示授权，或使用厂商卸载程序。"
+        case .unconfirmed: return "无法确认原应用已进入废纸篓，已保留关联数据。请检查访达中的应用和废纸篓。"
+        }
+    }
+}
+
+enum Removal {
+    static func needsFinder(_ e:Entry)->Bool {
+        e.kind == .app && !fm.isDeletableFile(atPath:e.id)
+    }
+    static func permissionError(_ error:Error)->Bool {
+        let err=error as NSError
+        if err.domain==NSCocoaErrorDomain && [NSFileReadNoPermissionError,NSFileWriteNoPermissionError].contains(err.code) {return true}
+        if err.domain==NSPOSIXErrorDomain && [Int(EACCES),Int(EPERM)].contains(err.code) {return true}
+        return (err.userInfo[NSUnderlyingErrorKey] as? Error).map(permissionError) ?? false
+    }
+    // Pass the path as an argument, never as script source. Finder owns any authentication.
+    static let script="""
+    on run argv
+        set targetApp to (POSIX file (item 1 of argv)) as alias
+        try
+            tell application id "com.apple.finder"
+                activate
+                delete targetApp
+            end tell
+            return 0
+        on error errText number errNum
+            return errNum
+        end try
+    end run
+    """
+    static func finderTrash(_ url:URL)throws {
+        let proc=Process(), output=Pipe()
+        proc.executableURL=URL(fileURLWithPath:"/usr/bin/osascript")
+        proc.arguments=["-e",script,"--",url.path]
+        proc.standardOutput=output
+        proc.standardError=FileHandle.nullDevice
+        try proc.run()
+        let data=output.fileHandleForReading.readDataToEndOfFile()
+        proc.waitUntilExit()
+        guard proc.terminationStatus==0 else {throw RemovalProblem.blocked}
+        switch String(decoding:data,as:UTF8.self).trimmingCharacters(in:.whitespacesAndNewlines) {
+        case "0":return
+        case "-128":throw RemovalProblem.cancelled
+        case "-1743","-1744":throw RemovalProblem.denied
+        default:throw RemovalProblem.blocked
+        }
+    }
+    static func move(_ e:Entry,app:Program,
+                     direct:(URL)throws->Void={try fm.trashItem(at:$0,resultingItemURL:nil)},
+                     finder:(URL)throws->Void=finderTrash)throws {
+        guard !e.locked,identity(e.url)==e.token,e.url.resolvingSymlinksInPath().path==e.id else {throw RemovalProblem.changed}
+        if !needsFinder(e) {
+            do {try direct(e.url);return}
+            catch {guard e.kind == .app,permissionError(error) else {throw error}}
+        }
+        guard !app.system,e.id==app.id,e.token==app.token,e.url.pathExtension.lowercased()=="app",
+              e.id.hasPrefix("/Applications/") || e.id.hasPrefix(home.appendingPathComponent("Applications").path+"/"),
+              let current=Program(e.url),current.token==app.token,current.key==app.key,
+              e.url.resolvingSymlinksInPath().path==e.id,
+              NSRunningApplication.runningApplications(withBundleIdentifier:app.key).isEmpty else {throw RemovalProblem.changed}
+        try finder(e.url)
+        guard !fm.fileExists(atPath:e.id),wasTrashed(app) else {throw RemovalProblem.unconfirmed}
+    }
+}
+
 final class Model:ObservableObject {
     @Published var apps=[Program]()
     @Published var remains=[Program]()
@@ -163,24 +237,45 @@ final class Model:ObservableObject {
                     self.report("未移动任何文件",ok ? "请先退出「\(a.name)」，再重试。":"应用或数据位置已变化，请刷新后重新选择。")
                     self.refresh(reset:true);return
                 }
-                var done=0, errors=[String]()
-                for e in items {
-                    do {
-                        guard identity(e.url)==e.token, e.url.resolvingSymlinksInPath().path==e.id else {throw CocoaError(.fileReadUnknown)}
-                        try fm.trashItem(at:e.url,resultingItemURL:nil)
-                        done+=1
-                    } catch {
-                        errors.append(short(e.url)+"  "+error.localizedDescription)
-                        if e.kind == .app {break}
+                DispatchQueue.global(qos:.userInitiated).async {
+                    var done=0, errors=[String]()
+                    // Process the bundle first, even if the review list changes its order.
+                    for e in items.sorted(by:{$0.kind.rawValue<$1.kind.rawValue}) {
+                        do {
+                            try Removal.move(e,app:a)
+                            done+=1
+                        } catch {
+                            let message=Removal.permissionError(error) ? "当前账号没有移动该项目的权限。" : error.localizedDescription
+                            errors.append(short(e.url)+"\n"+message)
+                            if e.kind == .app {break}
+                        }
                     }
+                    self.finishRemoval(a,items,done,errors)
                 }
-                if items.contains(where:{$0.kind == .app}) && done>0 {
-                    self.apps.removeAll{$0.token==a.token};self.pending.removeAll{$0.token==a.token}
-                }
-                self.selected=[];self.busy=false
-                self.report("已移到废纸篓 \(done) / \(items.count) 项",errors.isEmpty ? "清空废纸篓后才会释放空间。":errors.joined(separator:"\n"))
-                self.refresh(reset:true)
             }
+        }
+    }
+    private func finishRemoval(_ a:Program,_ items:[Entry],_ done:Int,_ errors:[String]) {
+        DispatchQueue.main.async {
+            NSApp.activate(ignoringOtherApps:true)
+            if done==0 && items.contains(where:{$0.kind == .app}) {
+                self.busy=false
+                let alert=NSAlert()
+                alert.messageText="未完成卸载，已保留关联数据"
+                alert.informativeText=errors.joined(separator:"\n")
+                alert.addButton(withTitle:"好")
+                if identity(a.url)==a.token {alert.addButton(withTitle:"在访达中显示")}
+                if alert.runModal() == .alertSecondButtonReturn {
+                    NSWorkspace.shared.activateFileViewerSelecting([a.url])
+                }
+                return
+            }
+            if items.contains(where:{$0.kind == .app}) && done>0 {
+                self.apps.removeAll{$0.token==a.token};self.pending.removeAll{$0.token==a.token}
+            }
+            self.selected=[];self.busy=false
+            self.report("已移到废纸篓 \(done) / \(items.count) 项",errors.isEmpty ? "清空废纸篓后才会释放空间。":errors.joined(separator:"\n"))
+            self.refresh(reset:true)
         }
     }
 }

@@ -23,6 +23,43 @@ precondition(m.chosen.count==2)
 m.quick(true)
 precondition(m.chosen.count==4 && m.chosen.contains{$0.kind == .container})
 precondition(validate(a,[found[0]],trashed:false,peers:[]))
+// Exercise protected app handling without sending Apple events or changing installed apps.
+func testProtectedRemoval() throws {
+    let userApps=home.appendingPathComponent("Applications")
+    try directory(userApps)
+    let folder=userApps.appendingPathComponent(".QingYuTest-"+uuid)
+    let target=folder.appendingPathComponent("Test '"+uuid+".app")
+    try directory(target.appendingPathComponent("Contents"))
+    defer { _=chmod(folder.path,0o700);try? fm.removeItem(at:folder) }
+    try fm.copyItem(at:appURL.appendingPathComponent("Contents/Info.plist"),to:target.appendingPathComponent("Contents/Info.plist"))
+    let program=Program(target)!
+    let entry=scan(program,peers:[],root:temp).first{$0.kind == .app}!
+    let denied=CocoaError(.fileWriteNoPermission)
+    do {
+        try Removal.move(entry,app:program,direct:{_ in throw denied},finder:{_ in throw RemovalProblem.cancelled})
+        fatalError("ignored cancellation")
+    } catch RemovalProblem.cancelled {}
+    let cache=found.first{$0.kind == .cache}!
+    do {
+        try Removal.move(cache,app:program,direct:{_ in throw denied},finder:{_ in fatalError("forwarded user data to Finder")})
+        fatalError("ignored denied data access")
+    } catch {precondition(Removal.permissionError(error))}
+    precondition(chmod(folder.path,0o555)==0 && Removal.needsFinder(entry))
+    do {
+        try Removal.move(entry,app:program,direct:{_ in fatalError()},finder:{_ in })
+        fatalError("accepted unverified move")
+    } catch RemovalProblem.unconfirmed {}
+    precondition(identity(cache.url)==cache.token && identity(target)==entry.token)
+    var destination:NSURL?
+    defer {if let u=destination as URL?,identity(u)==program.token {try? fm.removeItem(at:u)}}
+    try Removal.move(entry,app:program,direct:{_ in fatalError()},finder:{url in
+        precondition(url.path==target.path && chmod(folder.path,0o700)==0)
+        try fm.trashItem(at:url,resultingItemURL:&destination)
+    })
+    precondition(wasTrashed(program))
+    print("PASS protected folder, permission fallback, cancellation, identity and data isolation")
+}
+try testProtectedRemoval()
 let moved=temp.appendingPathComponent("new.app")
 try fm.moveItem(at:appURL,to:moved)
 precondition(!wasTrashed(a) && !validate(a,[found[0]],trashed:false,peers:[]))
